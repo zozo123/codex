@@ -2,6 +2,7 @@ use super::*;
 use pretty_assertions::assert_eq;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 use tempfile::tempdir;
 
 #[test]
@@ -42,6 +43,27 @@ exit 1
     let fake_bwrap_path: &Path = fake_bwrap.as_ref();
 
     assert_eq!(system_bwrap_warning_for_path(Some(fake_bwrap_path)), None);
+}
+
+#[test]
+fn system_bwrap_warning_returns_quickly_when_probe_is_slow() {
+    let fake_bwrap = write_fake_bwrap(
+        r#"#!/bin/sh
+sleep 5
+exit 0
+"#,
+    );
+    let fake_bwrap_path: &Path = fake_bwrap.as_ref();
+
+    let started = Instant::now();
+    let warning = system_bwrap_warning_for_path(Some(fake_bwrap_path));
+    let elapsed = started.elapsed();
+
+    assert_eq!(warning, None);
+    assert!(
+        elapsed < BWRAP_PROBE_TIMEOUT * 4,
+        "probe should bail near {BWRAP_PROBE_TIMEOUT:?}, took {elapsed:?}",
+    );
 }
 
 #[test]

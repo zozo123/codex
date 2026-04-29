@@ -1,9 +1,13 @@
 use crate::policy_transforms::should_require_platform_sandbox;
 use codex_protocol::models::PermissionProfile;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
 
 const SYSTEM_BWRAP_PROGRAM: &str = "bwrap";
 const MISSING_BWRAP_WARNING: &str = concat!(
@@ -61,8 +65,19 @@ fn system_bwrap_warning_for_path(system_bwrap_path: Option<&Path>) -> Option<Str
     None
 }
 
+/// Probe `bwrap` to confirm user namespaces are available. The probe binds `/`
+/// read-only, which on machines with NFS or autofs roots can take 20-30s while
+/// bubblewrap traverses every automount; previously the call ran with no
+/// timeout and stalled startup. We bound the probe at `BWRAP_PROBE_TIMEOUT`:
+/// if it doesn't return in time we kill the child and assume the sandbox
+/// works, since a slow-but-successful bwrap is the failure mode we want to
+/// tolerate. A real "no user namespaces" failure surfaces in well under the
+/// timeout (typically < 50ms).
+const BWRAP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const BWRAP_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 fn system_bwrap_has_user_namespace_access(system_bwrap_path: &Path) -> bool {
-    let output = match Command::new(system_bwrap_path)
+    let mut child = match Command::new(system_bwrap_path)
         .args([
             "--unshare-user",
             "--unshare-net",
@@ -71,13 +86,40 @@ fn system_bwrap_has_user_namespace_access(system_bwrap_path: &Path) -> bool {
             "/",
             "/bin/true",
         ])
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(output) => output,
+        Ok(child) => child,
         Err(_) => return true,
     };
 
-    output.status.success() || !is_user_namespace_failure(&output)
+    let deadline = Instant::now() + BWRAP_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stderr = Vec::new();
+                if let Some(mut handle) = child.stderr.take() {
+                    let _ = handle.read_to_end(&mut stderr);
+                }
+                let output = Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr,
+                };
+                return output.status.success() || !is_user_namespace_failure(&output);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return true;
+                }
+                std::thread::sleep(BWRAP_PROBE_POLL_INTERVAL);
+            }
+            Err(_) => return true,
+        }
+    }
 }
 
 pub(crate) fn is_wsl1() -> bool {
